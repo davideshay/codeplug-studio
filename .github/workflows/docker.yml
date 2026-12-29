@@ -1,0 +1,125 @@
+name: Docker image
+
+# One job, two duties: keep this fork's main in step with the upstream repo, then
+# build the container from the (possibly just-merged) tree and publish it to ghcr.
+# Scheduled runs are what notice an upstream update — GitHub pushes with
+# GITHUB_TOKEN deliberately do not start new workflow runs, so the build happens
+# in the same run as the sync rather than via a follow-up push trigger.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Every 6 hours, offset from the top of the hour to spread runner load.
+    - cron: '23 */6 * * *'
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: pskillen/codeplug-studio
+
+jobs:
+  docker:
+    # Never run from a copy of this file elsewhere (e.g. an upstream PR) or push
+    # someone else's image name.
+    if: github.repository == 'davideshay/codeplug-studio'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compute image reference
+        run: echo "IMAGE=ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge upstream main
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags --quiet upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Upstream already merged into this tree."
+            exit 0
+          fi
+          echo "SYNCED=true" >> "$GITHUB_ENV"
+          if ! git merge --no-edit -m "chore(upstream): merge ${UPSTREAM_REPO} main" upstream/main; then
+            git merge --abort
+            echo "::error title=Upstream sync conflict::upstream/main did not merge cleanly into this fork. Resolve manually (git fetch upstream && git merge upstream/main), or use GitHub's Sync fork button."
+            exit 1
+          fi
+
+      - name: Push sync commit to origin
+        if: github.event_name != 'pull_request' && env.SYNCED == 'true'
+        run: git push origin HEAD:refs/heads/main
+
+      - name: Point Docker metadata at the synced tree
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "GIT_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "GIT_REF=refs/heads/${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to ghcr.io
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix=sha-,format=short
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+          build-args: |
+            BUILD_VERSION=${{ github.event.pull_request.head.sha || github.sha }}
+            VITE_GOOGLE_CLIENT_ID=${{ vars.VITE_GOOGLE_CLIENT_ID }}
+            VITE_GA_MEASUREMENT_ID=${{ vars.VITE_GA_MEASUREMENT_ID }}
+            VITE_FIRMWARE_RELEASE_INDEX_URL=${{ vars.VITE_FIRMWARE_RELEASE_INDEX_URL }}
+            VITE_MESHFLOW_API_BASE_URL=${{ vars.VITE_MESHFLOW_API_BASE_URL }}
+
+      - name: Image summary
+        if: github.event_name != 'pull_request'
+        run: |
+          {
+            echo "Published:"
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

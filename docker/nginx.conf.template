@@ -1,0 +1,157 @@
+# Codeplug Studio — self-hosted static serving + same-origin API bridges.
+#
+# The /api/* rules mirror the Vite dev proxy (vite.config.ts) and the Cloudflare
+# Pages functions (functions/) so a self-hosted container behaves like the hosted
+# site. When merging upstream, check those two sources and keep this file in sync.
+# Notes in docker/README.md.
+
+# --- http-level maps (conf.d is included inside http {}) ---
+
+# RepeaterBook is deliberately NOT proxied — see the 410 block in the server below.
+
+# SatNOGS transmitters query: pass the client query through, defaulting format=json
+# like functions/api/satnogs/transmitters.ts.
+map $args $satnogs_qs {
+    ""      "?format=json";
+    default "?$args";
+}
+
+# Nominatim `limit`: clamp to 1..10 like buildNominatimSearchUpstreamUrl; anything
+# else (0, negative, non-numeric, absent) is omitted upstream-side.
+map $arg_limit $nominatim_limit {
+    ""               "";
+    "~^(?<nl>[1-9])$" $nl;
+    "~^10$"          "10";
+    "~^[1-9][0-9]+$" "10";
+    default          "";
+}
+
+server {
+    listen 80;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Variable-style proxy_pass targets resolve at runtime, so long-lived containers
+    # re-resolve upstream IPs instead of pinning one stale address. The official
+    # nginx image renders this .template at startup, substituting only ${NGINX_*}
+    # env vars (every other $var is left intact for nginx). Docker's embedded DNS
+    # is 127.0.0.11 (the image default); run other networks/runtimes with
+    # -e NGINX_RESOLVER=<their dns> instead.
+    resolver ${NGINX_RESOLVER} valid=600s ipv6=off;
+
+    gzip on;
+    gzip_types text/plain text/css application/javascript application/json text/csv;
+
+    # --- container healthcheck ---
+    location = /healthz {
+        access_log off;
+        return 200 "ok";
+    }
+
+    # --- same-origin API bridges ---
+
+    # CelesTrak amateur TLEs (fixed feed; client query ignored, like upstream).
+    location = /api/celestrak/amateur {
+        set $upstream "https://celestrak.org/NORAD/elements/gp.php?GROUP=amateur&FORMAT=tle";
+        proxy_pass $upstream;
+        proxy_ssl_server_name on;
+        proxy_set_header Host "celestrak.org";
+        proxy_set_header Accept "text/plain,*/*";
+    }
+
+    # AMSAT current TLEs (fallback satellite-KEP source).
+    location = /api/amsat/nasabare {
+        set $upstream "https://www.amsat.org/tle/current/nasabare.txt";
+        proxy_pass $upstream;
+        proxy_ssl_server_name on;
+        proxy_set_header Host "www.amsat.org";
+        proxy_set_header Accept "text/plain,*/*";
+    }
+
+    # IRTS Ireland repeater CSV (Anytone 578 format).
+    location = /api/irts/repeaters {
+        set $upstream "https://www.irts.ie/dnloads/repeaters_Anytone578.csv";
+        proxy_pass $upstream;
+        proxy_ssl_server_name on;
+        proxy_set_header Host "www.irts.ie";
+        proxy_set_header Accept "text/csv,text/plain,*/*";
+    }
+
+    # RadioID daily user dump CSV — needs the identifying User-Agent.
+    location = /api/radioid-static/user.csv {
+        set $upstream "https://radioid.net/static/user.csv";
+        proxy_pass $upstream;
+        proxy_ssl_server_name on;
+        proxy_set_header Host "radioid.net";
+        proxy_set_header Accept "text/csv";
+        proxy_set_header User-Agent "CodeplugStudio/1.0 (+https://codeplug.mm9pdy.net; mm9pdy@gmail.com)";
+    }
+
+    # RadioID DMR user lookups — query passes through. Accepts the slashless and
+    # slashed form; hosted Pages serves both.
+    location ~ ^/api/radioid/dmr/user/?$ {
+        set $upstream "https://database.radioid.net/api/dmr/user/$is_args$args";
+        proxy_pass $upstream;
+        proxy_ssl_server_name on;
+        proxy_set_header Host "database.radioid.net";
+        proxy_set_header Accept "application/json";
+    }
+
+    # SatNOGS DB transmitters matching channels — query passes through.
+    location = /api/satnogs/transmitters {
+        set $upstream "https://db.satnogs.org/api/transmitters/$satnogs_qs";
+        proxy_pass $upstream;
+        proxy_ssl_server_name on;
+        proxy_set_header Host "db.satnogs.org";
+        proxy_set_header Accept "application/json";
+    }
+
+    # Nominatim geocoding — forwards q and clamped limit only, pins format=jsonv2,
+    # and sends the User-Agent Nominatim's usage policy requires.
+    location = /api/nominatim/search {
+        if ($arg_q = "") {
+            return 400;
+        }
+        set_escape_uri $nom_q $arg_q;
+        set $nom_qs "format=jsonv2&q=$nom_q";
+        if ($nominatim_limit != "") {
+            set $nom_qs "$nom_qs&limit=$nominatim_limit";
+        }
+        set $upstream "https://nominatim.openstreetmap.org/search?$nom_qs";
+        proxy_pass $upstream;
+        proxy_ssl_server_name on;
+        proxy_set_header Host "nominatim.openstreetmap.org";
+        proxy_set_header Accept "application/json";
+        proxy_set_header User-Agent "CodeplugStudio/1.0 (+https://codeplug.mm9pdy.net; mm9pdy@gmail.com)";
+    }
+
+    # RepeaterBook hosted search is suspended upstream (RepeaterBook policy, December
+    # 2026) and the hosted site answers this exact 410 — mirrored here so old clients
+    # get the same message. Do NOT "fix" this by proxying RepeaterBook directly; it
+    # would get this deployment's IP blocked next.
+    location = /api/repeaterbook/export {
+        default_type application/json;
+        add_header Cache-Control "no-store" always;
+        return 410 '{"status":"error","code":"integration_suspended","message":"RepeaterBook search is paused in Codeplug Studio, and a new token won\'t help. Channels you\'ve already added are safe. Reload or update Studio to read more."}';
+    }
+
+    # --- static app ---
+
+    # Fresh index.html so deploys land without a hard refresh.
+    location = /index.html {
+        add_header Cache-Control "no-store";
+    }
+
+    # Content-hashed bundles — cache forever.
+    location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        try_files $uri =404;
+    }
+
+    # SPA fallback — Studio's router owns everything else.
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
