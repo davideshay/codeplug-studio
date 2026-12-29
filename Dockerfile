@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1
 # Codeplug Studio — self-hosted container.
 #
-# Two stages: a Node production build, then nginx serving the static bundle plus
-# same-origin /api/* bridges that mirror vite.config.ts (dev) and functions/ (the
-# hosted Cloudflare Pages deployment), so directory imports, satellite feeds and
-# address search work from the container's own origin. See docker/README.md.
+# Two stages: a Node production build, then nginx serving the static bundle —
+# a plain static app behind your ingress, like any other. The /api/* feed
+# bridges the hosted Cloudflare Pages deployment provides are opt-in
+# (--build-arg API_BRIDGES=true) for single-container hosts. See docker/README.md.
 
-FROM node:26-alpine AS build
+FROM node:22-alpine AS build
 WORKDIR /app
 
 # Dependencies first, so source edits don't invalidate the npm install layer.
@@ -37,12 +37,22 @@ ENV BUILD_ENV=$BUILD_ENV \
 
 RUN npm run build
 
-FROM nginx:1.30-alpine
-# Drop the shipped default site, and let the image entrypoint render our template
-# at startup (only ${NGINX_*} env vars are substituted; see the template header).
-RUN rm /etc/nginx/conf.d/default.conf
-COPY docker/nginx.conf.template /etc/nginx/templates/codeplug-studio.conf.template
+FROM nginx:1.27-alpine
+
+# Default: static-only nginx — plain server blocks, no resolver, no proxying.
+# Set API_BRIDGES=true to instead ship the /api/* feed bridges (rendered by the
+# official image's NGINX_* template mechanism; override NGINX_RESOLVER for the
+# DNS of the network it runs on — Docker embedded DNS is 127.0.0.11).
+ARG API_BRIDGES=false
 ENV NGINX_RESOLVER=127.0.0.11
+COPY docker/nginx.conf /etc/nginx/conf.d/10-codeplug.conf
+COPY docker/nginx.conf.template /etc/nginx/templates/20-codeplug-bridges.conf.template
+RUN rm /etc/nginx/conf.d/default.conf \
+ && if [ "$(printf '%s' "$API_BRIDGES" | tr '[:upper:]' '[:lower:]')" = "true" ]; then \
+        rm /etc/nginx/conf.d/10-codeplug.conf; \
+    else \
+        rm /etc/nginx/templates/20-codeplug-bridges.conf.template; \
+    fi
 COPY --from=build /app/dist /usr/share/nginx/html
 EXPOSE 80
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \

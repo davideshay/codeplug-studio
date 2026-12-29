@@ -1,11 +1,10 @@
 # Codeplug Studio container
 
-Self-hosting the web app: nginx serves the production bundle and the same-origin
-`/api/*` bridges the app expects, so one container is all you need. Built by
-`.github/workflows/docker.yml` and published to
+Self-hosting the web app as a plain **static** image: nginx serves the
+production bundle with an SPA fallback. The container holds no state — user
+projects live in browser storage, so no volumes, safe to restart, scale, and
+roll-update. Published by `.github/workflows/docker.yml` to
 [`ghcr.io/davideshay/codeplug-studio`](https://github.com/davideshay/codeplug-studio/pkgs/container/codeplug-studio).
-
-## Run
 
 ```bash
 docker run -d --name codeplug-studio -p 8080:80 --restart unless-stopped \
@@ -13,64 +12,63 @@ docker run -d --name codeplug-studio -p 8080:80 --restart unless-stopped \
 # open http://localhost:8080/
 ```
 
-Compose:
+## Feeding the /api/* routes (optional)
 
-```yaml
-services:
-  codeplug-studio:
-    image: ghcr.io/davideshay/codeplug-studio:latest
-    ports:
-      - '8080:80'
-    restart: unless-stopped
-```
+Studio's repeater-directory, satellite, and geocoding features fetch relative
+`/api/*` URLs. The third parties behind them block cross-origin browser calls
+(no CORS headers, some require a User-Agent), so the hosted site bridges them
+with Cloudflare Pages functions — in any other deployment _your edge_ does it.
+The endpoints, all public GETs, if you want to route them in Envoy Gateway or
+whatever fronts the app:
 
-To update, `docker compose pull && docker compose up -d` (tags: `latest`, `main`,
-`sha-<commit>`).
+| Path (exact/prefix)            | Upstream                                                       | Notes                                                        |
+| ------------------------------ | -------------------------------------------------------------- | ------------------------------------------------------------ |
+| `/api/celestrak/amateur`       | `celestrak.org/NORAD/elements/gp.php?GROUP=amateur&FORMAT=tle` | fixed URL                                                    |
+| `/api/amsat/nasabare`          | `www.amsat.org/tle/current/nasabare.txt`                       | fixed URL                                                    |
+| `/api/irts/repeaters`          | `www.irts.ie/dnloads/repeaters_Anytone578.csv`                 | fixed URL                                                    |
+| `/api/radioid-static/user.csv` | `radioid.net/static/user.csv`                                  | UA `CodeplugStudio/1.0 (…)`                                  |
+| `/api/radioid/dmr/user/`       | `database.radioid.net/api/dmr/user/`                           | pass query                                                   |
+| `/api/satnogs/transmitters`    | `db.satnogs.org/api/transmitters/`                             | pass query, default `format=json`                            |
+| `/api/nominatim/search`        | `nominatim.openstreetmap.org/search`                           | only `q`&`limit≤10`, force `format=jsonv2`, UA required      |
+| `/api/repeaterbook/export`     | —                                                              | return 410 — suspended by RepeaterBook; see template comment |
 
-## What's in the box
+Without bridges the app is fully usable; those features just show fetch errors.
 
-- Static SPA from `npm run build`, served with an SPA fallback.
-- Reverse-proxy bridges for the public directory/feed endpoints the UI calls —
-  repeater directories (IRTS), DMR contacts (RadioID), satellite TLEs (CelesTrak,
-  AMSAT, SatNOGS), and Nominatim address search. These mirror the dev proxy in
-  `vite.config.ts` and the Cloudflare functions in `functions/`; when merging
-  upstream, check those and keep `docker/nginx.conf` in sync.
-- RepeaterBook is **not** proxied: its hosted use is suspended upstream (see the
-  comment in `docker/nginx.conf.template`), and the container answers with the same
-  “paused” response the hosted site uses.
-- Your projects stay in browser storage — the container holds no data, so it is
-  stateless and safe to recreate.
+### Single-container alternative
 
-## Caveats
+Build with `--build-arg API_BRIDGES=true` to bake the bridges into nginx
+instead (mirrors `vite.config.ts` + `functions/` exactly, incl. the RepeaterBook
+410). This is the option for compose/plain-docker hosts without an API gateway;
+it re-adds the resolver requirement — point `-e NGINX_RESOLVER=` at a DNS that
+can resolve the upstreams (Docker embedded DNS: `127.0.0.11`).
 
-- **Web Serial radio write needs a secure context.** `http://localhost:…` is fine;
-  a LAN IP over plain HTTP makes browsers hide the Serial API. For LAN use, put
-  the container behind a TLS proxy or use a locally trusted cert.
-- **Google Drive save/load** only appears if a client id is baked at build time:
-  `--build-arg VITE_GOOGLE_CLIENT_ID=…apps.googleusercontent.com` (build args are
-  inlined into the bundle, not read at runtime).
-- **Analytics / firmware index / Meshflow** default to the upstream public
-  services; override with build args below (empty = upstream default; analytics
-  stays off unless you set a measurement id).
+## Kubernetes
+
+The default image is an ordinary static app: port 80, `GET /healthz` for
+liveness/readiness, no env, no PVC, no ServiceAccount. TLS and any `/api/*`
+routing belong to your ingress (Envoy Gateway), like every other service.
+If the cluster forbids root containers, rebuild with
+`--build-arg BASE_IMAGE=nginxinc/nginx-unprivileged:1.27-alpine` and listen on
+8080 — say so and I'll parameterize it.
 
 ## Build args
 
-| Arg                               | Default  | Meaning                                                                                   |
-| --------------------------------- | -------- | ----------------------------------------------------------------------------------------- |
-| `BUILD_ENV`                       | `docker` | Shown in the footer; any value other than `prod`/`main` keeps all gated features visible. |
-| `BUILD_VERSION`                   | `docker` | Footer version string (CI passes the commit sha).                                         |
-| `VITE_GOOGLE_CLIENT_ID`           | —        | Web OAuth client id for Google Drive.                                                     |
-| `VITE_GA_MEASUREMENT_ID`          | —        | GA4 id; leave unset to keep analytics off.                                                |
-| `VITE_FIRMWARE_RELEASE_INDEX_URL` | upstream | `releases.json` for the flasher.                                                          |
-| `VITE_MESHFLOW_API_BASE_URL`      | upstream | Meshflow API for Nearby → Meshtastic.                                                     |
+| Arg                               | Default  | Meaning                                                                  |
+| --------------------------------- | -------- | ------------------------------------------------------------------------ |
+| `API_BRIDGES`                     | `false`  | `true` = nginx also proxies the `/api/*` feeds (single-container mode).  |
+| `BUILD_ENV`                       | `docker` | Footer tag; anything but `prod`/`main` keeps all gated features visible. |
+| `BUILD_VERSION`                   | `docker` | Footer version (CI passes the commit sha).                               |
+| `VITE_GOOGLE_CLIENT_ID`           | —        | Web OAuth client id enabling Google Drive save/load.                     |
+| `VITE_GA_MEASUREMENT_ID`          | —        | GA4 id; unset keeps analytics off.                                       |
+| `VITE_FIRMWARE_RELEASE_INDEX_URL` | upstream | `releases.json` for the flasher.                                         |
+| `VITE_MESHFLOW_API_BASE_URL`      | upstream | Meshflow API for Nearby → Meshtastic.                                    |
 
-Build locally (needs Docker with BuildKit):
+## Caveats
 
-```bash
-docker build -t codeplug-studio .
-```
-
-The image listens on **80** and has a `/healthz` healthcheck. The `/api/*` bridges
-resolve their upstreams through the resolver in `docker/nginx.conf.template`
-(`-e NGINX_RESOLVER=…`, default `127.0.0.11` — Docker's embedded DNS). Use a
-different value on `--network host` or Podman, e.g. `-e NGINX_RESOLVER=1.1.1.1`.
+- **Web Serial radio write needs a secure context** — HTTPS (Envoy TLS is
+  fine) or `localhost`; plain-HTTP LAN IPs make browsers hide the Serial API.
+  Chromium-family browsers only.
+- **All user data is keyed to the browser origin.** Changing host or scheme
+  (http→https) looks like a brand-new empty app; Google Drive save/load is the
+  migration path, so decide your hostname before real use.
+- Build args are inlined at image build time, not read at runtime.
