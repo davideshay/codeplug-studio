@@ -6,7 +6,7 @@
 # Pages functions) baked in, so every feature works from one container.
 # Your ingress just needs one route to this pod. See docker/README.md.
 
-FROM node:22-alpine AS build
+FROM node:26-alpine AS build
 WORKDIR /app
 
 # Dependencies first, so source edits don't invalidate the npm install layer.
@@ -37,14 +37,11 @@ ENV BUILD_ENV=$BUILD_ENV \
 
 RUN npm run build
 
-FROM nginx:1.27-alpine
-# Ships the /api/* feed bridges (docker/nginx.conf.template) — the official
-# image's entrypoint renders ${NGINX_*} vars at container start. Default
-# resolver is Docker's embedded DNS; on Kubernetes set NGINX_RESOLVER to the
-# cluster DNS ClusterIP (kubectl -n kube-system get svc kube-dns).
-COPY docker/nginx.conf.template /etc/nginx/templates/codeplug-studio.conf.template
+FROM nginx:1.31-alpine
+# Plain site config, zero runtime configuration: proxy targets are literal so
+# nginx resolves them at startup from the container's own resolv.conf.
+COPY docker/nginx.conf /etc/nginx/conf.d/codeplug.conf
 RUN rm /etc/nginx/conf.d/default.conf
-ENV NGINX_RESOLVER=127.0.0.11
 COPY --from=build /app/dist /usr/share/nginx/html
 EXPOSE 80
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \

@@ -17,40 +17,38 @@ docker run -d --name codeplug-studio -p 8080:80 --restart unless-stopped \
 
 ## Runtime configuration
 
-One env var, and only off Docker's own network:
-
-| Env              | Default      | When to set                                                                                                                           |
-| ---------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `NGINX_RESOLVER` | `127.0.0.11` | Kubernetes / Podman / host networking: your DNS ClusterIP (`kubectl -n kube-system get svc kube-dns -o jsonpath='{.spec.clusterIP}'`) |
-
-Everything else (analytics, Google Drive OAuth id, firmware/meshflow URLs) is
-Vite-baked at image build time via the build args below — CI reads them from
-repo _Variables_, so set them there, not at runtime.
+**None.** The image takes no env vars. `docker/nginx.conf` uses literal proxy
+targets, so nginx resolves feed hostnames at startup from the container's own
+resolv.conf — identical behavior under plain docker, compose, and Kubernetes.
+(Vite-baked options like the Google Drive client id are image build args below,
+supplied by CI from repo _Variables_ — never runtime settings.) If a feed
+starts failing with 502 after very long container uptime, the upstream's IP
+rotated; a restart or rollout re-resolves it.
 
 ## What the container bridges
 
-`docker/nginx.conf.template` mirrors `vite.config.ts` + `functions/` — re-check
-after upstream merges. Table for reference (also what you'd need if you ever
-move the bridges into your gateway instead):
+`docker/nginx.conf` mirrors `vite.config.ts` + `functions/` — re-check after
+upstream merges. Table for reference (also what you'd need if you ever move the
+bridges into your ingress instead):
 
-| Path (exact/prefix)            | Upstream                                                       | Notes                                                   |
-| ------------------------------ | -------------------------------------------------------------- | ------------------------------------------------------- |
-| `/api/celestrak/amateur`       | `celestrak.org/NORAD/elements/gp.php?GROUP=amateur&FORMAT=tle` | fixed URL                                               |
-| `/api/amsat/nasabare`          | `www.amsat.org/tle/current/nasabare.txt`                       | fixed URL                                               |
-| `/api/irts/repeaters`          | `www.irts.ie/dnloads/repeaters_Anytone578.csv`                 | fixed URL                                               |
-| `/api/radioid-static/user.csv` | `radioid.net/static/user.csv`                                  | UA `CodeplugStudio/1.0 (…)`                             |
-| `/api/radioid/dmr/user/`       | `database.radioid.net/api/dmr/user/`                           | pass query                                              |
-| `/api/satnogs/transmitters`    | `db.satnogs.org/api/transmitters/`                             | pass query, default `format=json`                       |
-| `/api/nominatim/search`        | `nominatim.openstreetmap.org/search`                           | only `q`&`limit≤10`, force `format=jsonv2`, UA required |
-| `/api/repeaterbook/export`     | —                                                              | 410 — suspended by RepeaterBook; do not proxy directly  |
+| Path (exact/prefix)            | Upstream                                                       | Notes                                                     |
+| ------------------------------ | -------------------------------------------------------------- | --------------------------------------------------------- |
+| `/api/celestrak/amateur`       | `celestrak.org/NORAD/elements/gp.php?GROUP=amateur&FORMAT=tle` | fixed URL                                                 |
+| `/api/amsat/nasabare`          | `www.amsat.org/tle/current/nasabare.txt`                       | fixed URL                                                 |
+| `/api/irts/repeaters`          | `www.irts.ie/dnloads/repeaters_Anytone578.csv`                 | fixed URL                                                 |
+| `/api/radioid-static/user.csv` | `radioid.net/static/user.csv`                                  | UA `CodeplugStudio/1.0 (…)`                               |
+| `/api/radioid/dmr/user/`       | `database.radioid.net/api/dmr/user/`                           | pass query                                                |
+| `/api/satnogs/transmitters`    | `db.satnogs.org/api/transmitters/`                             | pass query, ensure `format=json`                          |
+| `/api/nominatim/search`        | `nominatim.openstreetmap.org/search`                           | forwards `q`/`limit`, forces `format=jsonv2`, UA required |
+| `/api/repeaterbook/export`     | —                                                              | 410 — suspended by RepeaterBook; do not proxy directly    |
 
 ## Kubernetes
 
-`k8s/codeplug.yaml` + `k8s/codeplug-httproute.yaml` in this package:
-Namespace, Deployment (`:latest`, probes on `/healthz`, one env var), Service,
-and one HTTPRoute to the Service. If the cluster forbids root containers, the
-stock nginx base needs a one-arg rebuild on `nginxinc/nginx-unprivileged`
-(listens 8080) — ask before you need it.
+`k8s/codeplug.yaml` + `k8s/codeplug-httproute.yaml` in this package: Namespace,
+Deployment (probes on `/healthz`, zero env), Service, and one HTTPRoute to the
+Service — your normal app pattern, no special plumbing. If the cluster forbids
+root containers, the stock nginx base needs a rebuild on
+`nginxinc/nginx-unprivileged` (listens 8080) — ask before you need it.
 
 ## Build args
 
@@ -65,7 +63,7 @@ stock nginx base needs a one-arg rebuild on `nginxinc/nginx-unprivileged`
 
 ## Caveats
 
-- **Web Serial radio write needs a secure context** — HTTPS (your gateway's TLS
+- **Web Serial radio write needs a secure context** — HTTPS (your ingress TLS
   is fine) or `localhost`; plain-HTTP LAN IPs make browsers hide the Serial
   API. Chromium-family browsers only.
 - **All user data is keyed to the browser origin.** Changing host or scheme
